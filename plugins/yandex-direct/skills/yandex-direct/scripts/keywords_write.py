@@ -43,7 +43,7 @@ REWRITE_NOTE = (
 # (`report_presets.json`, пресет `search_queries`). Имена — те, что отдаёт
 # Директ; порядок столбцов не важен, разбор идёт по заголовку.
 QUERY_COLUMN = "Query"
-REPORT_NUMBERS = ("Impressions", "Clicks", "Cost", "Conversions")
+REPORT_NUMBERS = ("Impressions", "Clicks", "Cost")
 
 # Форма строки отчёта. Перечень полей открыт намеренно: столбцы выбирает тот,
 # кто заказывал выгрузку, и закрытый перечень отвергал бы законный отчёт с
@@ -205,37 +205,6 @@ def _folded(phrase: str) -> str:
     return text[1:] if text[:1] in ("!", "+") else text
 
 
-def _words(text: str) -> list:
-    """Слова фразы в том виде, в каком их сравнивают: без операторов у каждого.
-
-    Оператор бывает не только у первой позиции: `купить !печь` и `купить +для`
-    — законные минус-фразы, и Директ ставит оператор фиксации формы сам.
-    Снятый только с начала строки, он оставляет `!печь` словом, которого в
-    запросе нет никогда, и минус-фраза выглядит несработавшей.
-
-    Разбор слова берётся у `phrases`: там он уже есть и используется
-    кросс-минусовкой. Свой был бы вторым написанием одного правила, и разошлись
-    бы они на первом же новом операторе."""
-    return [one for one in (phrases.bare(word)
-                            for word in _folded(text).split()) if one]
-
-
-def _blocked(query: str, minuses) -> bool:
-    """Отсечён ли запрос хоть одной из уже стоящих минус-фраз.
-
-    Дословного совпадения здесь мало, и разница видна на первом же прогоне:
-    минус-фраза `грядки` отсекает запрос «грядки оцинкованные купить», а
-    сравнение строк их не сводит — и команда предложила бы заминусовать то,
-    что уже заминусовано, приписав этим показам цену, которой давно нет.
-
-    Минус-фраза срабатывает, когда **все** её слова есть в запросе; порядок
-    Директу безразличен. Словоформы тут не разбираются: без морфологии
-    «грядка» и «грядки» останутся разными словами, и ошибка пойдёт в
-    безопасную сторону — лишнее предложение, а не пропущенное отсечение."""
-    words = set(_words(query))
-    return any(found and set(found) <= words for found in minuses)
-
-
 def _unique(items) -> list:
     seen, found = set(), []
     for one in items:
@@ -303,14 +272,12 @@ def read_report(path: Path) -> list:
         raise DirectFailure(f"В {path} нет ни одной строки с запросом.")
     # Трафик и расход нужны для порогов; конверсии проверяются отдельно,
     # поскольку имя столбца зависит от целей и атрибуции.
-    missing = [name for name in REPORT_NUMBERS if name != "Conversions"
-               and not any(name in row for row in found)]
+    missing = [name for name in REPORT_NUMBERS if not any(name in row for row in found)]
     if missing:
         raise DirectFailure(
             f"В {path} нет столбцов {', '.join(missing)}. Без них нельзя "
             f"оценить трафик и расход. Закажите отчёт пресетом `search_queries`."
         )
-    conversion_columns(found)
     return found
 
 
@@ -423,85 +390,130 @@ def campaign_owners(client, account, accounts, sets) -> dict:
             phrases.CAMPAIGNS, request, account=account,
             use_operator_units=lambda: accounts.use_operator_units(
                 account, need=need)):
-        body = item.get(phrases.CAMPAIGN_TYPES.get(item.get("Type"), "")) or {}
-        for number in items_of(body.get("NegativeKeywordSharedSetIds")):
-            if int(number) in wanted:
-                found.setdefault(int(number), []).append(item.get("Id"))
+        for number in shared_ids(item):
+            if number in wanted:
+                found.setdefault(number, []).append(item.get("Id"))
     return found
 
 
-def effective_negatives(client, account, accounts, *, level, record) -> list:
-    """Всё, чем запрос уже отсечён на действующих уровнях.
-
-    Уровни **складываются**: у группы работают её собственные минус-фразы, её
-    наборы из библиотеки, минус-фразы кампании и наборы кампании. Список, собранный по одному уровню, ровно
-    настолько же неполон — и каждый пропущенный уровень возвращает человеку
-    уже сделанную работу под видом новой.
-
-    Перечень наборов у кампании лежит внутри типовой структуры, и типов, у
-    которых его нет, два: `CPM_BANNER_CAMPAIGN` и `SMART_CAMPAIGN` отвечают
-    кодом 8000 на само упоминание поля (замер 30.08.2026). Поэтому имена
-    запрашиваются по перечню `SHARED_SET_CAMPAIGNS`, а не по всем типам."""
-    said = list(items_of(record.get("NegativeKeywords")))
-    sets = [int(one) for one in
-            items_of(record.get("NegativeKeywordSharedSetIds"))]
-    # У группы своя кампания, у кампании — она сама: минус-фразы кампании
-    # действуют в обоих случаях, а перечень её наборов читается только так.
-    campaign = record.get("CampaignId") if level == "group" else record.get("Id")
-    if campaign is not None:
-        parent = read_one(client, account, accounts, phrases.CAMPAIGNS,
-                          phrases.campaign_negatives_read(), campaign)
-        said += items_of(parent.get("NegativeKeywords"))
-        body = parent.get(phrases.CAMPAIGN_TYPES.get(parent.get("Type"), "")) or {}
-        sets += [int(one) for one in
-                 items_of(body.get("NegativeKeywordSharedSetIds"))]
-    sets = sorted(dict.fromkeys(sets))
-    if sets:
-        request = dict(phrases.shared_set_read())
-        request["SelectionCriteria"] = {"Ids": sets}
-        need = Limits.load().units_cost(phrases.SHARED_SETS, "get", len(sets))
-        found = list(client.get_all(
-            phrases.SHARED_SETS, request, account=account,
-            use_operator_units=lambda: accounts.use_operator_units(
-                account, need=need)))
-        # Набор, который не прочитался, — не «набор без минус-фраз». Приняв
-        # его за пустой, команда предложит заминусовать то, что он и так
-        # отсекает: человек увидит прошлый расход за уже сделанной работой, а
-        # повторная запись потратит конечную длину списка. Идентификаторы сюда
-        # пришли из самого кабинета, так что пропажа — это отказ, а не норма.
-        phrases.all_named([one.get("Id") for one in found], sets,
-                          "наборы минус-фраз")
-        for item in found:
-            said += items_of(item.get("NegativeKeywords"))
-    return list(dict.fromkeys(said))
+def shared_ids(record: dict) -> list[int]:
+    """У группы наборы лежат в корне, у кампании — внутри структуры её типа."""
+    field = phrases.CAMPAIGN_TYPES.get(record.get("Type"))
+    body = (record.get(field) or {}) if field else record
+    return [int(one) for one in items_of(body.get("NegativeKeywordSharedSetIds"))]
 
 
-def suggest_negatives(rows, *, min_clicks: int = 0, min_cost: float = 0.0,
-                      known=(), in_micros: bool = True) -> list:
-    """Что предложить в минус-фразы по отчёту и во сколько это обошлось.
+def indexed_negatives(record: dict, sets: dict) -> dict:
+    level = "группа" if "CampaignId" in record else "кампания"
+    owner = f"{level} {record['Id']}"
+    sources = {text: [owner] for text in items_of(record.get("NegativeKeywords"))}
+    for number in shared_ids(record):
+        shared = sets[number]
+        name = f" «{shared['Name']}»" if shared.get("Name") else ""
+        for text in items_of(shared.get("NegativeKeywords")):
+            sources.setdefault(text, []).append(f"набор {number}{name}, {owner}")
+    return phrases.negative_index(sources)
 
-    Предлагается **запрос целиком**, а не выдернутое из него слово. Слово,
-    выбранное автоматически, отсекает и то, чего человек отсекать не просил:
-    «купить» в мусорном запросе — то же «купить», что в коммерческом.
-    Запрос же отсекает ровно себя, и человек видит, что именно уходит.
 
-    Отбираются запросы с явным нулём по всем столбцам конверсий и всем строкам
-    запроса. Цели и модели не складываются: достаточно любой положительной,
-    в том числе дробной конверсии или пропуска, чтобы запрос не предлагать.
+def read_negative_scope(client: Client, account: str, accounts: Accounts,
+                        args: argparse.Namespace, *, with_groups: bool) -> tuple:
+    """Один срез настроек для отчёта и проверки. Наборы запрашиваем вместе."""
+    groups = {}
+    campaign_id = args.campaign
+    if args.group is not None:
+        group = read_one(client, account, accounts, phrases.GROUPS,
+                         {"FieldNames": list(phrases.GROUP_FIELDS)}, args.group)
+        campaign_id = group["CampaignId"]
+        groups[group["Id"]] = group
+    campaign = read_one(client, account, accounts, phrases.CAMPAIGNS,
+                        phrases.campaign_negatives_read(), campaign_id)
+    if args.group is None and with_groups:
+        request = {"SelectionCriteria": {"CampaignIds": [campaign_id]},
+                   "FieldNames": list(phrases.GROUP_FIELDS)}
+        need = Limits.load().units_cost(phrases.GROUPS, "get")
+        groups = {item["Id"]: item for item in client.get_all(
+            phrases.GROUPS, request, account=account,
+            use_operator_units=lambda: accounts.use_operator_units(account, need=need))}
+    ids = sorted({number for obj in [campaign, *groups.values()]
+                  for number in shared_ids(obj)})
+    sets = {item["Id"]: item for item in read_sets(client, account, accounts, ids)} if ids else {}
+    common = indexed_negatives(campaign, sets)
+    local = {gid: indexed_negatives(group, sets) for gid, group in groups.items()}
+    return campaign, groups, common, local
 
-    `known` — то, что уже заминусовано на любом из уровней. Повторное
-    предложение уже стоящей минус-фразы не ошибка, но человеку оно врёт про
-    цену вопроса: эти показы уже отсечены."""
-    if not rows:
-        return []
-    columns = conversion_columns(rows)
-    seen = [_words(one) for one in known]
-    rolled, excluded = {}, set()
-    for row in rows:
-        query = (row.get(QUERY_COLUMN) or "").strip()
-        if _blocked(query, seen):
+
+def conflicts(client: Client, account: str, accounts: Accounts,
+              args: argparse.Namespace) -> int:
+    """Ищем пересечения по настройкам, даже если по ключу ещё не было показов."""
+    campaign, groups, common, local = read_negative_scope(
+        client, account, accounts, args, with_groups=True)
+    records = read_keywords(client, account, accounts, group=args.group,
+                            campaign=args.campaign)
+    active = [item for item in records.values() if item["State"] == "ON"]
+    auto = {item["AdGroupId"] for item in active if phrases.is_autotargeting(item)}
+    found = {}
+    checked = 0
+    for item in active:
+        if phrases.is_autotargeting(item):
             continue
-        found = rolled.setdefault(query, {name: 0 for name in REPORT_NUMBERS})
+        gid = item["AdGroupId"]
+        if gid not in groups:
+            raise DirectFailure(f"Не прочитались настройки группы {gid}.")
+        checked += 1
+        words, _ = phrases.split_phrase(item["Keyword"])
+        for index in (common, local[gid]):
+            for negative, sources, reason in phrases.negative_hits(" ".join(words), index):
+                if reason:
+                    continue
+                row = found.setdefault((gid, negative), {
+                    "group_id": gid, "group_name": groups[gid]["Name"],
+                    "negative": negative, "sources": [], "keywords": [],
+                    "autotargeting": gid in auto})
+                for source in sources:
+                    if source not in row["sources"]:
+                        row["sources"].append(source)
+                key = {"id": item["Id"], "text": item["Keyword"]}
+                if key not in row["keywords"]:
+                    row["keywords"].append(key)
+
+    rows = list(found.values())
+    if args.json:
+        say(json.dumps({"campaign_id": campaign["Id"], "groups_checked": len(groups),
+                        "keywords_checked": checked, "conflicts": rows}, ensure_ascii=False))
+        return 0
+    lines = [
+        f"Кампания {campaign['Id']} · групп {len(groups)}, включённых ключей {checked}. "
+        f"Возможных пересечений {len(rows)} · групп с ними {len({r['group_id'] for r in rows})}.",
+        "Сравнение по словам без склонения. Полный список ключей и их ID — с --json.",
+    ]
+    if rows:
+        lines.append("До 18.01.2027 пересечение отменяет минус для ключа, с этой даты "
+                     "— для всей его группы, включая автотаргетинг.")
+    for row in rows:
+        keys = row["keywords"]
+        more = f" и ещё {len(keys) - 1}" if len(keys) > 1 else ""
+        state = "вкл" if row["autotargeting"] else "выкл"
+        lines.append(f"{row['group_name']} ({row['group_id']}) · «{row['negative']}» "
+                     f"({', '.join(row['sources'])}) → «{keys[0]['text']}»{more} "
+                     f"· автотаргетинг {state}")
+    cache_module.outline(lines)
+    return 0
+
+
+def suggest_negatives(rows: list, *, columns: list[str], common: dict, local: dict,
+                      min_clicks: int = 0, min_cost: float = 0.0,
+                      in_micros: bool = True) -> tuple[list, list]:
+    """Одна сумма на запрос в выбранной области. Совпадения с текущими
+    настройками показываем отдельно и никогда не передаём в запись."""
+    rolled, excluded = {}, set()
+    by_group = {str(gid): index for gid, index in local.items()}
+    for row in rows:
+        query = row[QUERY_COLUMN].strip()
+        gid = str(row.get("AdGroupId") or "").strip()
+        if "AdGroupId" in row and gid not in by_group:
+            raise DirectFailure(f"Не удалось проверить группу отчёта «{gid or 'без ID'}».")
+        groups = rolled.setdefault(query, {})
+        found = groups.setdefault(gid, {name: 0 for name in REPORT_NUMBERS})
         for name in columns:
             value = _number(row.get(name), where=name, missing=None)
             if value is not None and value < 0:
@@ -511,23 +523,41 @@ def suggest_negatives(rows, *, min_clicks: int = 0, min_cost: float = 0.0,
         for name in ("Impressions", "Clicks"):
             found[name] += int(_number(row.get(name), where=name))
         found["Cost"] += micros(row.get("Cost"), in_micros=in_micros)
-    found = [
-        {"query": query, **numbers} for query, numbers in rolled.items()
-        if query not in excluded
-        and numbers["Clicks"] >= min_clicks
-        and numbers["Cost"] >= int(round(min_cost * 1_000_000))
-    ]
-    found.sort(key=lambda one: (-one["Cost"], -one["Clicks"], one["query"]))
-    return found
+
+    candidates, review = [], []
+    threshold = int(round(min_cost * 1_000_000))
+    for query, groups in rolled.items():
+        numbers = {name: sum(part[name] for part in groups.values()) for name in REPORT_NUMBERS}
+        matches = []
+        for gid in [None, *groups]:
+            index = common if gid is None else by_group.get(gid)
+            if not index:
+                continue
+            for negative, origins, reason in phrases.negative_hits(query, index):
+                note = f"«{negative}» ({', '.join(origins)})"
+                if gid and len(groups) > 1:
+                    part = groups[gid]
+                    note += (f" · в этой группе кликов {part['Clicks']}, "
+                             f"расход {format_api(part['Cost'])}")
+                matches.append(f"{note} — {reason}" if reason else note)
+        if matches:
+            if numbers["Clicks"] or numbers["Cost"]:
+                review.append({"query": query, **numbers, "matches": matches})
+        elif (query not in excluded and numbers["Clicks"] >= min_clicks
+              and numbers["Cost"] >= threshold):
+            candidates.append({"query": query, **numbers})
+    for section in (candidates, review):
+        section.sort(key=lambda one: (-one["Cost"], -one["Clicks"], one["query"]))
+    return candidates, review
 
 
-def report_lines(found, currency: str = "") -> list:
-    """Цена вопроса: сколько стоили запросы, которые предлагается отсечь."""
+def report_lines(found: list, title: str, currency: str = "") -> list:
+    """Суммы запросов одного раздела независимо от числа совпадений."""
     cost = sum(one["Cost"] for one in found)
     clicks = sum(one["Clicks"] for one in found)
     shows = sum(one["Impressions"] for one in found)
     lines = [
-        f"Запросов без конверсий: {len(found)}. Показов {shows}, кликов "
+        f"{title} · запросов {len(found)}, показов {shows}, кликов "
         f"{clicks}, расход {format_api(cost, currency)}."
     ]
     for one in found:
@@ -535,6 +565,8 @@ def report_lines(found, currency: str = "") -> list:
             f"  {one['query']} · показов {one['Impressions']}, кликов "
             f"{one['Clicks']}, расход {format_api(one['Cost'], currency)}"
         )
+        if one.get("matches"):
+            lines.append("    " + " · ".join(one["matches"]))
     return lines
 
 
@@ -1077,7 +1109,7 @@ def set_task(client, account, accounts, args) -> tuple:
                 [phrases.shared_set_add_operation(
                     args.name, args.phrase,
                     guard=phrases.sets_capacity(
-                        lambda: all_sets(client, account, accounts)))])
+                        lambda: read_sets(client, account, accounts)))])
     if args.action == "delete":
         # Подключённый набор не удаляется, но проверяет это `phrases.unattached`
         # по снимку конвейера, а не чтением отсюда. Своё чтение здесь и стоило
@@ -1162,7 +1194,7 @@ class Parser(argparse.ArgumentParser):
         self.exit(2, redact(f"{self.prog}: {message}\n"))
 
 
-def add_common(parser, *, leaf: bool) -> None:
+def add_common(parser, *, leaf: bool, read_only: bool = False) -> None:
     """Общие флаги. Ставятся и на корень, и на каждое действие.
 
     Только на корне их мало: `argparse` разбирает их до подкоманды, и
@@ -1177,15 +1209,17 @@ def add_common(parser, *, leaf: bool) -> None:
                         default=default, help="контур и набор переменных")
     parser.add_argument("--account", metavar="ЛОГИН", default=default,
                         help="логин кабинета; при отсутствии берётся активный")
+    parser.add_argument("--json", action="store_true",
+                        default=argparse.SUPPRESS if leaf else False,
+                        help="машиночитаемый вывод")
+    if read_only:
+        return
     parser.add_argument("--apply", action="store_true",
                         default=argparse.SUPPRESS if leaf else False,
                         help="выполнить запись; без него — проверка")
     parser.add_argument("--dry-run", action="store_true", dest="dry_run",
                         default=argparse.SUPPRESS if leaf else False,
                         help="проверка без записи (умолчание)")
-    parser.add_argument("--json", action="store_true",
-                        default=argparse.SUPPRESS if leaf else False,
-                        help="машиночитаемый вывод")
 
 
 def pair(text: str):
@@ -1312,6 +1346,13 @@ def build_parser() -> Parser:
             step.add_argument("--shared-set", action="append", type=int,
                               dest="shared")
         add_mode(step)
+    check = negative.add_parser(
+        "conflicts",
+        help="проверить пересечения минус-фраз с ключами по группам без записи")
+    add_common(check, leaf=True, read_only=True)
+    scope = check.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--campaign", type=int)
+    scope.add_argument("--group", type=int)
     from_report = negative.add_parser(
         "from-report", parents=[common],
         help="предложить минус-фразы по отчёту поисковых запросов")
@@ -1320,22 +1361,17 @@ def build_parser() -> Parser:
                              help="выгрузка SEARCH_QUERY_PERFORMANCE_REPORT в TSV")
     from_report.add_argument("--campaign", type=int)
     from_report.add_argument("--group", type=int)
-    from_report.add_argument("--min-clicks", type=int, default=0, dest="min_clicks")
+    from_report.add_argument("--min-clicks", type=int, default=0,
+                             help="минимум кликов для кандидатов")
     from_report.add_argument("--min-cost", type=finite, default=0.0,
-                             dest="min_cost")
+                             help="минимальный расход для кандидатов в валюте кабинета")
     from_report.add_argument("--money-in-currency", action="store_true",
                              dest="money_in_currency",
                              help="деньги в отчёте в валюте, а не в микро — "
                                   "так выгружает интерфейс кабинета")
     from_report.add_argument("--phrase", action="append", default=[],
                              help="какие из предложенных запросов минусовать")
-    # Режимов у этой команды нет, и это не упущение. Снять минус-фразу она не
-    # может по построению: предлагаются только запросы, которые **не**
-    # отсечены, а всё отсечённое из предложений выпадает — снимать было бы
-    # нечего из того, что показано. Заменить список целиком она может, но это
-    # означало бы стереть все прежние минус-фразы ради выбранных из отчёта —
-    # разрушение под видом добавления. Обе операции делает `negative group` и
-    # `negative campaign`, где список виден целиком.
+    # Только добавление одобренных кандидатов. Список целиком здесь не заменяют.
     from_report.set_defaults(mode="add")
 
     library = kinds.add_parser("set", help="наборы минус-фраз").add_subparsers(
@@ -1424,7 +1460,8 @@ def research(client, account, accounts, args) -> int:
     return 0
 
 
-def from_report(client, account, accounts, args) -> tuple:
+def from_report(client: Client, account: str, accounts: Accounts,
+                args: argparse.Namespace) -> tuple | None:
     """Разбор отчёта и, если человек назвал фразы, задача на их запись."""
     # Ровно одна цель. Названные обе — это опечатка, и молча выбрать одну
     # значило бы исполнить половину просьбы, отчитавшись за целое.
@@ -1435,38 +1472,32 @@ def from_report(client, account, accounts, args) -> tuple:
             "выбранная за человека — половину просьбы, выданную за целое."
         )
     level = "campaign" if args.group is None else "group"
-    service = phrases.CAMPAIGNS if level == "campaign" else phrases.GROUPS
     identifier = args.campaign if level == "campaign" else args.group
-    read = ({"FieldNames": list(phrases.CAMPAIGN_FIELDS)} if level == "campaign"
-            else {"FieldNames": list(phrases.GROUP_FIELDS)})
-    record = read_one(client, account, accounts, service, read, identifier)
-    current = items_of(record.get("NegativeKeywords"))
-    # Отсеивается по **всем** действующим уровням, а пишется — только в свой.
-    # Уровни складываются, и запрос, отсечённый минус-фразой кампании, из
-    # группы уже не идёт: показанный свежим кандидатом, он врёт про цену
-    # вопроса прошлым расходом, а записанный повторно тратит конечную длину
-    # списка на работу, которая сделана.
     rows = within(read_report(args.report), level, identifier)
-    warn("Столбцы конверсий: " + ", ".join(conversion_columns(rows))
-         + ". Предлагаются только запросы с нулём по всем этим столбцам; "
-           "пропуски и прочерки не считаются нулём.")
-    found = suggest_negatives(rows,
-                              min_clicks=args.min_clicks,
-                              min_cost=args.min_cost,
-                              known=effective_negatives(client, account,
-                                                        accounts, level=level,
-                                                        record=record),
-                              in_micros=not args.money_in_currency)
-    # Валюты в отчёте нет: столбца с ней Директ не выводит и параметра для неё
-    # не предусмотрел (`REPORTS.md`, раздел 10). Берётся она из перечня
-    # кабинетов, а он читает её у `Clients.get`.
+    columns = conversion_columns(rows)
+    has_groups = any("AdGroupId" in row for row in rows)
+    campaign, groups, common, local = read_negative_scope(
+        client, account, accounts, args, with_groups=has_groups)
+    record = campaign if level == "campaign" else groups[identifier]
+    current = items_of(record.get("NegativeKeywords"))
+    if not has_groups:
+        warn("Без AdGroupId проверены только минусы кампании и её наборов.")
+    warn("Столбцы конверсий: " + ", ".join(columns)
+         + ". В кандидаты попадают только запросы с явным нулём по всем столбцам.")
+    found, review = suggest_negatives(
+        rows, columns=columns, min_clicks=args.min_clicks, min_cost=args.min_cost,
+        common=common, local=local, in_micros=not args.money_in_currency)
     cabinet = accounts.by_login(account)
-    for line in report_lines(found, cabinet.currency if cabinet else ""):
+    currency = cabinet.currency if cabinet else ""
+    if review:
+        warn("Совпадения с текущими настройками. Суммы за период по запросу целиком, "
+             "независимо от конверсий. Повторно не добавляем.")
+        for line in report_lines(review, "Проверить минус", currency):
+            warn(line)
+    for line in report_lines(found, "Кандидаты без конверсий", currency):
         warn(line)
     if not args.phrase:
-        warn("Ни одна фраза не названа: команда показала цену вопроса и "
-             "ничего не пишет. Что именно минусовать — выбирает человек, "
-             "аргументом `--phrase`.")
+        warn("Записи нет. Выбрать кандидата можно через --phrase.")
         return None
     # Минусуется только предложенное. Иначе команда — обычная запись
     # минус-фраз, притворившаяся работой по отчёту: опечатка в `--phrase`
@@ -1479,10 +1510,8 @@ def from_report(client, account, accounts, args) -> tuple:
             "Этих запросов среди предложенных нет: "
             + "; ".join(f"«{excerpt(one, 48)}»" for one in unknown[:5])
             + (f" и ещё {len(unknown) - 5}" if len(unknown) > 5 else "")
-            + ". Команда минусует то, что показала: у остального нет ни "
-              "расхода, ни конверсий, за которые его выбрали, — а бывает, что "
-              "его отсеяли именно за конверсии. Произвольную минус-фразу "
-              "пишет `negative group` или `negative campaign`."
+            + ". Через --phrase доступны только кандидаты без конверсий. "
+              "Раздел «Проверить минус» исключён из записи."
         )
     wanted = merged(current, args.phrase, args.mode)
     if wanted == current:
@@ -1501,12 +1530,16 @@ def from_report(client, account, accounts, args) -> tuple:
 
 
 def run(args) -> int:
+    if args.kind == "negative" and args.action == "conflicts" and args.apply:
+        raise DirectFailure("Проверка пересечений ничего не меняет. Уберите --apply.")
     client = Client.from_env(profile=args.env, account=args.account, warn=warn)
     accounts = Accounts.load(client, warn=warn)
     account = resolve_account(accounts, client, args.account)
 
     if args.kind == "keyword" and args.action == "research":
         return research(client, account, accounts, args)
+    if args.kind == "negative" and args.action == "conflicts":
+        return conflicts(client, account, accounts, args)
     if args.kind == "set" and args.action == "list":
         return show_sets(client, account, accounts, args)
 
@@ -1565,40 +1598,23 @@ def run(args) -> int:
     return report_out(report, args, shown=bool(seen))
 
 
-def all_sets(client, account, accounts) -> list:
-    """Все наборы минус-фраз кабинета.
-
-    Перечисляются вызовом **без** `SelectionCriteria`: пустой `SelectionCriteria`
-    и любой критерий, кроме `Ids`, дают 8000, и
-    отсюда прежнее «перечислить нельзя». Правило на деле другое: критерий,
-    если он есть, обязан содержать `Ids`."""
-    request = dict(phrases.shared_set_read())
-    need = Limits.load().units_cost(phrases.SHARED_SETS, "get", None)
-    return list(client.get_all(
+def read_sets(client: Client, account: str, accounts: Accounts,
+              ids: list[int] | None = None) -> list:
+    """Без SelectionCriteria Директ перечисляет все наборы. Пустой критерий недопустим."""
+    request = phrases.shared_set_read()
+    if ids:
+        request["SelectionCriteria"] = {"Ids": list(ids)}
+    need = Limits.load().units_cost(phrases.SHARED_SETS, "get", len(ids) if ids else None)
+    found = list(client.get_all(
         phrases.SHARED_SETS, request, account=account,
-        use_operator_units=lambda: accounts.use_operator_units(
-            account, need=need)))
+        use_operator_units=lambda: accounts.use_operator_units(account, need=need)))
+    phrases.all_named([item["Id"] for item in found], ids, "наборы минус-фраз")
+    return found
 
 
 def show_sets(client, account, accounts, args) -> int:
-    """Что лежит в наборах минус-фраз. Читает, ничего не меняет.
-
-    Без идентификаторов показывает весь кабинет: перечисление возможно, если
-    `SelectionCriteria` в запросе нет вовсе. С идентификаторами — только их, и
-    тогда пропажа названного — отказ."""
-    if not args.set:
-        found = all_sets(client, account, accounts)
-    else:
-        request = dict(phrases.shared_set_read())
-        request["SelectionCriteria"] = {"Ids": [int(one) for one in args.set]}
-        need = Limits.load().units_cost(phrases.SHARED_SETS, "get",
-                                        len(args.set))
-        found = list(client.get_all(
-            phrases.SHARED_SETS, request, account=account,
-            use_operator_units=lambda: (
-                accounts.use_operator_units(account, need=need))))
-        phrases.all_named([one.get("Id") for one in found], args.set,
-                          "наборы минус-фраз")
+    """Что лежит в наборах минус-фраз. Читает, ничего не меняет."""
+    found = read_sets(client, account, accounts, args.set)
     if args.json:
         say(json.dumps(found, ensure_ascii=False))
         return 0

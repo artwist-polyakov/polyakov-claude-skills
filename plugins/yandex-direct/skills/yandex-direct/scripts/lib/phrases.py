@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterator
 
 import policy as policies
 from config import DirectFailure, excerpt, short
@@ -382,6 +383,41 @@ def split_phrase(text: str):
         else:
             words.append(token)
     return words, minuses
+
+
+def _words(text: str) -> tuple[str, ...]:
+    return tuple(word for token in text.split() if (word := bare(token).replace("ё", "е")))
+
+
+def negative_index(sources: dict[str, list[str]]) -> dict:
+    """Первое слово минуса обязательно встретится в запросе. Индекс строим
+    один раз на список, чтобы не перебирать все минусы для каждой строки."""
+    index = {}
+    for text, origins in sources.items():
+        words = _words(text)
+        if words:
+            ordered = [_words(part) for part in re.findall(r"\[([^\]]+)\]", text)]
+            index.setdefault(words[0], []).append(
+                (text, origins, frozenset(words), len(words), ordered))
+    return index
+
+
+def negative_hits(text: str, index: dict) -> Iterator[tuple[str, list[str], str]]:
+    """Буквальные совпадения. Отдельно поясняем, когда оператор мешает
+    полному пересечению. По одним словам нельзя судить о прошлом показе."""
+    words = _words(text)
+    present = set(words)
+    for first in dict.fromkeys(words):
+        for negative, origins, required, size, ordered in index.get(first, ()):
+            if not required <= present:
+                continue
+            reason = ""
+            if '"' in negative and len(words) != size:
+                reason = "кавычки фиксируют число слов, оно отличается"
+            elif any(not any(words[i:i + len(part)] == part for i in range(len(words)))
+                     for part in ordered):
+                reason = "другой порядок слов или вставка внутри квадратных скобок"
+            yield negative, origins, reason
 
 
 def significant(text: str) -> dict:
