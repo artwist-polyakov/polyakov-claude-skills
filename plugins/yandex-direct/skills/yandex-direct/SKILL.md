@@ -89,6 +89,9 @@ uv run scripts/report.py --account "логин" --campaign 123 --list-goals
 Сам выявляй редкие показы и риск раздробить спрос по слишком узким группам;
 объясняй их пользователю, даже если он не спрашивал о статусах.
 
+При аудите поиска, работе с ключами и минус-фразами или разборе нецелевого
+трафика [проверь пересечения ключевых и минус-фраз](references/PLAYBOOK.md#пересечения-ключевых-и-минус-фраз).
+
 По умолчанию используй автоматическую атрибуцию `AUTO`: команда `report.py`
 выбирает её, если `--attribution` не задан. Если в кампании или стратегии стоит
 другая модель, например `LC`, объясни расхождение и предложи выбрать: отчёт по
@@ -295,7 +298,7 @@ ID сегмента Метрики, условия Директа и привя�
 | Создание и изменения | `campaign_write.py`, `ads_write.py`, `keywords_write.py` | [CHANGES.md](references/CHANGES.md), [naming.md](references/naming.md) |
 | Дополнительные поля кампании | `campaign_write.py fields` | [CHANGES.md](references/CHANGES.md#дополнительные-поля-кампании) |
 | Фиды, товарные объявления и фильтры товаров | `feeds.py`, `shopping.py` | [FEEDS.md](references/FEEDS.md) |
-| Ставки и пересечения фраз | `bids.py`, `cross_negative.py` | [PLAYBOOK.md](references/PLAYBOOK.md) |
+| Ставки и кросс-минусовка | `bids.py`, `cross_negative.py` | [PLAYBOOK.md](references/PLAYBOOK.md) |
 | Локальные данные | `cache.py` | Просмотр и очистка кеша без обращений к API |
 
 Параметры отслеживания в ссылках: [url_macros.md](references/url_macros.md).
