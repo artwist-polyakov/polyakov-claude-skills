@@ -915,7 +915,8 @@ def remember_after(report, remembered, pending, args) -> None:
             warn(f"Запись в Директ выполнена, но сохранить {label} не удалось: {failure}")
 
 
-def lifecycle_operation(method: str, ids: list, *, state=None):
+def lifecycle_operation(method: str, ids: list, *, state=None, read=None, guard=None,
+                        batch_limit: int | None = None) -> Operation:
     """Остановка, возобновление, архивация, разархивация, модерация, удаление."""
     gone = method == "delete"
     expect = None
@@ -941,7 +942,8 @@ def lifecycle_operation(method: str, ids: list, *, state=None):
     return Operation(
         responsive.SERVICE, method, selection="Ids",
         items=[{"Id": one} for one in ids], expect=expect, changes=changes,
-        read=responsive.read_params(), expect_gone=gone,
+        read=read or responsive.read_params(), expect_gone=gone, guard=guard,
+        batch_limit=batch_limit,
     )
 
 

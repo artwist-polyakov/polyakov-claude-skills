@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import money
 from config import DirectFailure, excerpt
+from errors import TransportFailure, required
+
+if TYPE_CHECKING:
+    from accounts import Accounts
+    from direct import Client
 
 SERVICE_GROUPS = "adgroups"
 SERVICE_ADS = "ads"
@@ -513,6 +520,31 @@ def fits_selection(service: str, criteria: dict, limits=None) -> None:
                 f"такой запрос целиком и берёт за отказ баллы; разбейте "
                 f"выборку на части."
             )
+
+
+def index_records(records: list, service: str, requested: list | None = None) -> dict:
+    found = {}
+    for one in records:
+        identifier = required(one, "Id", int, f"{service}.get")
+        if isinstance(identifier, bool) or identifier <= 0:
+            raise TransportFailure(f"{service}.get: Id должен быть положительным целым числом.",
+                                   retryable=False)
+        if identifier in found or (requested is not None and identifier not in requested):
+            raise TransportFailure(f"{service}.get: повторный или незапрошенный Id {identifier}.",
+                                   retryable=False)
+        found[identifier] = one
+    return found
+
+
+def read_records(client: Client, account: str, accounts: Accounts, service: str, params: dict) -> dict:
+    from writer import Limits
+
+    requested = (params.get("SelectionCriteria") or {}).get("Ids")
+    need = Limits.load().units_cost(service, "get", len(requested or []) or None)
+    records = client.get_all(
+        service, params, account=account,
+        use_operator_units=lambda: accounts.use_operator_units(account, need=need))
+    return index_records(records, service, requested)
 
 
 def group_params(campaign_ids=None, group_ids=None) -> dict:

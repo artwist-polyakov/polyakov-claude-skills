@@ -29,7 +29,7 @@ LIMITS_PATH = SKILL_DIR / "references" / "limits.json"
 
 GONE_METHODS = frozenset({"delete"})
 
-ONE_AT_A_TIME = frozenset({"delete", "archive", "moderate"})
+ONE_AT_A_TIME = frozenset({"delete", "archive"})
 
 
 class _WholeAccount:
@@ -1114,6 +1114,8 @@ class Report:
 
     def __init__(self, task: Task):
         self.task = task
+        # Поэлементные результаты с исходными метками, в том числе при частичном отказе.
+        self.entries: list[dict] = []
         self.preview = []
         self.problems = []
         self.accepted = []
@@ -1565,7 +1567,9 @@ class Writer:
                     return
 
     def _packets(self, operation: Operation) -> list:
-        if operation.method.casefold() in ONE_AT_A_TIME or operation.clears:
+        method = operation.method.casefold()
+        if (method in ONE_AT_A_TIME or operation.clears
+                or (method == "moderate" and operation.batch_limit is None)):
             return [[item] for item in enumerate(operation.items)]
         limit = operation.batch_limit or self.limits.batch(operation.service,
                                                            operation.method)
@@ -1893,6 +1897,11 @@ class Writer:
 
     def _note(self, entry: dict, report) -> bool:
         """Строка журнала после записи. Отказ становится отчётом, а не обрывом."""
+        profile = getattr(getattr(self.client, "settings", None), "profile", None)
+        if profile:
+            entry["profile"] = profile
+        if report is not None:
+            report.entries.append(entry)
         try:
             self.journal.record(entry)
             return True
