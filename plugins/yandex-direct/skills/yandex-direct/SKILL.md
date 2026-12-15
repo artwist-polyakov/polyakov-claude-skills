@@ -253,7 +253,13 @@ ROAS не учитывает себестоимость и прочие расх
 дополнения учитывай в выводе. Команды, сравнение до/после и границы проверки —
 [references/PREVIEW.md](references/PREVIEW.md).
 
-Для записи новой картинки в кабинет покажи пользователю сам файл и проверь
+Для готовых баннеров в существующей группе ЕПК в РСЯ используй
+[`banners.py`](references/CHANGES.md#графические-объявления-в-рся).
+Покажи все макеты и ссылки, проверь требования по тематике. Загружай файлы,
+создавай графические объявления и отправляй выбранные черновики на модерацию
+отдельными шагами. До отправки предупреди о возможных расходах после допуска.
+
+Для новой картинки в комбинаторном объявлении покажи пользователю файл и проверь
 его содержание. Загрузи файл через `images.py upload`, затем передай полученный
 `AdImageHash` в `--image` команды `ads_write.py ad create` или `ad update`.
 Адрес картинки для предпросмотра и хеш загруженной картинки для объявления —
@@ -290,6 +296,7 @@ ID сегмента Метрики, условия Директа и привя�
 | Объявления и фразы | `ads.py`, `keywords.py` | [API_OBJECTS.md](references/API_OBJECTS.md) |
 | Автотаргетинг и категории запросов | `keywords.py`, `keywords_write.py autotargeting` | [AUTOTARGETING.md](references/AUTOTARGETING.md) |
 | Загрузка и проверка изображений | `images.py` | [CHANGES.md](references/CHANGES.md#загрузка-изображений) |
+| Графические объявления в РСЯ | `banners.py` | [CHANGES.md](references/CHANGES.md#графические-объявления-в-рся) |
 | Быстрые ссылки и уточнения | `extensions.py`, `ads.py --with-extensions` | [EXTENSIONS.md](references/EXTENSIONS.md) |
 | Сегменты Метрики и ретаргетинг | `retargeting.py`, `bids.py modifier`, `ads_write.py group targets` | [RETARGETING.md](references/RETARGETING.md) |
 | Статистика, цели и сравнения | `report.py` | [REPORTS.md](references/REPORTS.md) |

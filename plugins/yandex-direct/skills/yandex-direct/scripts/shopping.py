@@ -22,7 +22,7 @@ from accounts import Accounts, resolve_account  # noqa: E402
 from cache import Cache, outline  # noqa: E402
 from config import DirectFailure, preload_secrets, redact  # noqa: E402
 from direct import Client  # noqa: E402
-from errors import required, TransportFailure  # noqa: E402
+from errors import required  # noqa: E402
 from feed_objects import read_feeds  # noqa: E402
 from writer import Limits, Operation, PROBLEM, Task, UNLOGGED, UNVERIFIED, Writer, showing  # noqa: E402
 
@@ -120,29 +120,6 @@ def read_params(args):
     return params
 
 
-def index_records(records, service, requested=None):
-    found = {}
-    for one in records:
-        identifier = required(one, "Id", int, f"{service}.get")
-        if isinstance(identifier, bool) or identifier <= 0:
-            raise TransportFailure(f"{service}.get: Id должен быть положительным целым числом.",
-                                   retryable=False)
-        if identifier in found or (requested is not None and identifier not in requested):
-            raise TransportFailure(f"{service}.get: повторный или незапрошенный Id {identifier}.",
-                                   retryable=False)
-        found[identifier] = one
-    return found
-
-
-def read_records(client, account, accounts, service, params):
-    requested = (params.get("SelectionCriteria") or {}).get("Ids")
-    need = Limits.load().units_cost(service, "get", len(requested or []) or None)
-    records = client.get_all(
-        service, params, account=account,
-        use_operator_units=lambda: accounts.use_operator_units(account, need=need))
-    return index_records(records, service, requested)
-
-
 def shopping_body(record):
     if record.get("Type") != "SHOPPING_AD" or not isinstance(record.get(STRUCTURE), dict):
         raise DirectFailure(f"Объявление {record.get('Id')}: нужен тип SHOPPING_AD "
@@ -172,14 +149,14 @@ def guard_for(client, account, accounts, args, body):
     def guard(records):
         try:
             if args.action == "add":
-                groups = read_records(client, account, accounts, "adgroups",
-                                      objects.group_params(group_ids=[args.group]))
+                groups = objects.read_records(client, account, accounts, "adgroups",
+                                              objects.group_params(group_ids=[args.group]))
                 group = groups.get(args.group)
                 if not group or group.get("Type") != "UNIFIED_AD_GROUP":
                     raise DirectFailure("Товарное объявление можно создать только "
                                         "в существующей группе UNIFIED_AD_GROUP (ЕПК).")
-                existing = read_records(client, account, accounts, "ads",
-                                        objects.ads_params(group_ids=[args.group]))
+                existing = objects.read_records(client, account, accounts, "ads",
+                                                objects.ads_params(group_ids=[args.group]))
                 if any(one.get("Type") == "SHOPPING_AD" and one.get("State") != "ARCHIVED"
                        for one in existing.values()):
                     raise DirectFailure("В группе уже есть неархивное товарное объявление; "
@@ -201,7 +178,7 @@ def guard_for(client, account, accounts, args, body):
 
 def read_processing(client, account, accounts, identifiers):
     """Параметры записаны отдельно от фоновой генерации товарных объявлений."""
-    records = read_records(client, account, accounts, "ads", objects.ads_params(ad_ids=identifiers))
+    records = objects.read_records(client, account, accounts, "ads", objects.ads_params(ad_ids=identifiers))
     if set(records) != set(identifiers):
         raise DirectFailure("При проверке генерации Ads.get вернул неполный или другой набор объявлений.")
     feed_ids = set()
@@ -348,7 +325,7 @@ def run(args):
         params = objects.ads_params(ad_ids=args.ad, group_ids=[args.group] if args.group else None,
                                     campaign_ids=[args.campaign] if args.campaign else None)
         entry = ads_command.read_ads(Cache.from_args(args, account), client, accounts, account, params)
-        found = index_records(entry.data, "ads", args.ad)
+        found = objects.index_records(entry.data, "ads", args.ad)
         for identifier in args.ad or []:
             if identifier not in found:
                 raise DirectFailure(f"Объявление {identifier} не найдено в выбранном кабинете.")

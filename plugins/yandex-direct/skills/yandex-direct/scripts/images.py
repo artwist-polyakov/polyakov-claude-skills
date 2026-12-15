@@ -22,9 +22,9 @@ from accounts import Accounts, resolve_account  # noqa: E402
 from config import DirectFailure, preload_secrets, redact  # noqa: E402
 from direct import Client  # noqa: E402
 from errors import optional, required  # noqa: E402
-from writer import Limits, Operation, Task, Writer, showing  # noqa: E402
+from writer import WHOLE_ACCOUNT, Limits, Operation, Task, Writer, showing  # noqa: E402
 
-FIELDS = ["AdImageHash", "Name", "Type", "OriginalUrl", "PreviewUrl"]
+FIELDS = ["AdImageHash", "Name", "Type", "Subtype", "OriginalUrl", "PreviewUrl"]
 
 
 def say(text):
@@ -71,12 +71,12 @@ def dimensions(data: bytes) -> tuple:
                         "Нужен файл JPG, PNG или GIF с корректным заголовком.")
 
 
-def read_image(path, name, limits: Limits) -> tuple:
+def read_image(path: str | Path, name: str | None, limits: Limits, *, fixed: bool = False) -> tuple:
     """Прочитать один файл в пределах справочника и проверить размеры для РСЯ."""
     path = Path(path).expanduser()
     rules = limits.data["media"]["image"]
-    allowed = rules["other_ad_types"]
-    maximum = allowed["max_bytes"]
+    allowed = rules["image_ad" if fixed else "other_ad_types"]
+    maximum = min(120_000, allowed["max_bytes"]) if fixed else allowed["max_bytes"]
     with path.open("rb") as source:
         data = source.read(maximum + 1)
     if len(data) > maximum:
@@ -86,20 +86,10 @@ def read_image(path, name, limits: Limits) -> tuple:
         raise DirectFailure(f"Формат {kind} не разрешён справочником Директа.")
     if width <= 0 or height <= 0:
         raise DirectFailure("Ширина и высота изображения должны быть больше нуля.")
-    fits = False
-    for rule in allowed["rules"]:
-        ratio = width / height
-        if "ratio_range" in rule:
-            fits = (rule["ratio_range"]["min"] <= ratio <= rule["ratio_range"]["max"]
-                    and rule["side_min"] <= width <= rule["side_max"]
-                    and rule["side_min"] <= height <= rule["side_max"])
-        else:
-            fits = (rule["ratio_min"] <= ratio <= rule["ratio_max"]
-                    and rule["min_width"] <= width <= rule["max_width"]
-                    and rule["min_height"] <= height <= rule["max_height"])
-        if fits:
-            break
-    if not fits:
+    if fixed:
+        if [width, height] not in allowed["sizes"]:
+            raise DirectFailure(f"Размер {width}×{height} не входит в media.image.image_ad.sizes.")
+    elif not fits_regular(width, height, allowed["rules"]):
         raise DirectFailure(
             f"Размер {width}×{height} не подходит для изображения текстового "
             "объявления в РСЯ по media.image.other_ad_types в limits.json.")
@@ -113,22 +103,52 @@ def read_image(path, name, limits: Limits) -> tuple:
     details = {"file": str(path.resolve()), "name": name, "format": kind,
                "width": width, "height": height, "bytes": len(data),
                "sha256": hashlib.sha256(data).hexdigest()}
+    if fixed:
+        item["Type"] = "FIXED_IMAGE"
+        # Имя с отпечатком позволяет найти загрузку при потере ответа AdImages.add.
+        limit = limits.rule_for("AdImage.Name")["max_length"]
+        digest = details["sha256"]
+        item["Name"] = f"{name[:limit - len(digest) - 1]} {digest}"
+        details["subtype"] = f"IMG_{width}_{height}"
     return item, details
 
 
-def upload_operation(item: dict) -> Operation:
-    label = item["Name"]
-    changes = [policy.Change(object_id=label, what=said, field=field,
-                             after=item[field], service="изображение")
-               for field, said in (("Name", "имя"), ("ImageData", "содержимое файла"))]
+def fits_regular(width: int, height: int, rules: list) -> bool:
+    ratio = width / height
+    for rule in rules:
+        if "ratio_range" in rule:
+            if (rule["ratio_range"]["min"] <= ratio <= rule["ratio_range"]["max"]
+                    and rule["side_min"] <= width <= rule["side_max"]
+                    and rule["side_min"] <= height <= rule["side_max"]):
+                return True
+        elif (rule["ratio_min"] <= ratio <= rule["ratio_max"]
+              and rule["min_width"] <= width <= rule["max_width"]
+              and rule["min_height"] <= height <= rule["max_height"]):
+            return True
+    return False
+
+
+def upload_operation(files: list[tuple[dict, dict]], limits: Limits) -> Operation:
+    titles = {"Name": "имя", "ImageData": "содержимое файла", "Type": "тип", "Subtype": "размер"}
+    items, changes, expect = [], [], []
+    for item, details in files:
+        items.append(item)
+        # Для одинаковых байтов Директ может сохранить старое имя.
+        check = {key: value for key, value in item.items() if key != "Name"}
+        if item.get("Type") == "FIXED_IMAGE":
+            check["Subtype"] = details["subtype"]
+        expect.append(check)
+        changes.extend(policy.Change(object_id=details["name"], what=titles[key], field=key,
+                                     after=value, service="изображение")
+                       for key, value in (item | check).items())
     return Operation(
-        "adimages", "add", params_key="AdImages", items=[item], changes=changes,
+        "adimages", "add", params_key="AdImages", items=items, changes=changes,
         id_field="AdImageHash", read_key="AdImageHashes", results_key="AddResults",
-        read={"FieldNames": FIELDS}, labels=[label], search=None, batch_limit=1,
+        read={"FieldNames": FIELDS}, labels=[details["name"] for _, details in files],
+        search=("Name", WHOLE_ACCOUNT) if items[0].get("Type") == "FIXED_IMAGE" else None,
+        batch_limit=limits.data["batch_special"]["AdImages.add"]["recommended_per_call"],
         texts={"Name": "AdImage.Name"}, unread=("ImageData",),
-        # При повторной загрузке тех же байтов Директ может сохранить старое
-        # имя. Результат загрузки — возвращённый и перечитанный хеш, не переименование.
-        expect=[{"ImageData": item["ImageData"]}],
+        expect=expect,
     )
 
 
@@ -213,7 +233,7 @@ def run(args) -> int:
             f"SHA-256 {details['sha256']}")
     engine = Writer(client, account, accounts=accounts, apply=args.apply,
                     show=showing(seen=seen, quiet=args.json, notes=[note]), warn=warn)
-    report = engine.run(Task("загрузка изображения", [upload_operation(item)]))
+    report = engine.run(Task("загрузка изображения", [upload_operation([(item, details)], limits)]))
     records, details_error = [], ""
     if report.ok and report.applied and report.written:
         try:
