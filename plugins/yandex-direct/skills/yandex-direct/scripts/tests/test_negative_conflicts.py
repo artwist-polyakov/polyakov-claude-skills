@@ -131,6 +131,28 @@ class NegativeConflictsTests(unittest.TestCase):
             connect.assert_not_called()
 
 
+class MergeNegativesTests(unittest.TestCase):
+    def test_add_preserves_existing_operators_and_duplicates(self) -> None:
+        original = ["!кабинет", "кабинет", "кабинет"]
+        current = original.copy()
+        result = command.merged(current, ["вход", "Вход", "кабинет"], "add")
+        self.assertEqual(current, original)
+        self.assertEqual(result, [*original, "вход"])
+        self.assertEqual(command.merged(result, ["вход"], "add"), result)
+
+    def test_operators_are_part_of_the_rule(self) -> None:
+        rules = ["!кабинет", "кабинет", '"кабинет"', "+как", "!как", "как"]
+        self.assertEqual(command.merged(rules[:1], rules[1:], "add"), rules)
+        self.assertEqual(command.merged([], rules * 2, "replace"), rules)
+        self.assertEqual(command.merged(rules, ["кабинет", "!как"], "remove"),
+                         ["!кабинет", '"кабинет"', "+как", "как"])
+
+    def test_remove_keeps_unrelated_duplicates_and_normalizes_spelling(self) -> None:
+        self.assertEqual(command.merged(["!чертеж", "чертеж", "вход", "вход"],
+                                        [" ЧЕРТЁЖ "], "remove"),
+                         ["!чертеж", "вход", "вход"])
+
+
 class FromReportTests(unittest.TestCase):
     def setUp(self) -> None:
         self.client = FakeClient()
@@ -183,6 +205,87 @@ class FromReportTests(unittest.TestCase):
         self.rows += "101\t201\tремонт фильтра\t7\t2\t100\t0\tошибка\n"
         with self.assertRaisesRegex(command.DirectFailure, "Conversions_2_AUTO"):
             self.report("--group", "201")
+
+    def test_issue_202_coverage_is_independent_of_candidate_thresholds(self) -> None:
+        # Распределение показов условное, итоги и запросы из #202.
+        queries = [
+            ("вордстат", 6), ("яндекс бизнес личный кабинет", 5),
+            ("яндекс маркет вход продавца", 3), ("яндекс метрика вход", 3),
+            ("определите последовательность действий", 1),
+            ("вордстат операторы яндекс", 2), ("вордстат официальный сайт", 1),
+            ("яндекс вордстат 2026", 1), ("яндекс бизнес зайти в кабинет", 1),
+            ("яндекс директ личный кабинет", 1), ("яндекс реклама личный кабинет", 1),
+            ("яндекс рекламный кабинет", 1), ("кабинет рся", 1), ("яндекс директ вход", 1),
+        ]
+        rows = [{"Query": query, "Impressions": str(count), "Clicks": "0", "Cost": "0",
+                 "Conversions": "0"} for query, count in queries]
+        narrow = [f'"{query}"' for query, _ in queries[:4]] + [queries[4][0]]
+        broad = ["вордстат", "кабинет", "вход", "последовательность"]
+        for rules, total, impressions in ((narrow, 5, 18), (broad, 14, 28),
+                                          (broad + ['"яндекс метрика вход"'], 14, 28)):
+            with self.subTest(rules=rules):
+                candidates, _, coverage = command.suggest_negatives(
+                    rows, columns=["Conversions"], common={}, local={}, selected=rules, min_clicks=20)
+                self.assertEqual(candidates, [])
+                self.assertEqual(len(coverage), total)
+                self.assertEqual(sum(row["Impressions"] for row in coverage), impressions)
+
+    def test_selected_phrases_show_additional_queries_once_before_thresholds(self) -> None:
+        self.rows += ("101\t201\tкабинет\t30\t20\t50000000\t0\t0\n"
+                      "101\t201\tвход\t25\t20\t50000000\t0\t0\n"
+                      "101\t201\tвход в кабинет\t4\t0\t0\t0\t0\n"
+                      "101\t202\tвход в кабинет\t2\t1\t1000000\t--\t0.5\n"
+                      "101\t201\tкабинет рся\t3\t0\t0\t0\t0\n")
+        self.rows += "".join(f"101\t201\tпример {i}\t1\t0\t0\t0\t0\n" for i in range(200))
+        self.rows += ("101\t201\tнастроить рекламный кабинет\t2\t1\t2000000\t1\t0\n"
+                      "102\t203\tчужой кабинет\t3\t1\t1000000\t1\t0\n")
+        _, operations = self.report("--campaign", "101", "--min-clicks", "20", "--min-cost", "40",
+                                    "--phrase", "вход", "--phrase", "кабинет")
+        self.assertEqual(operations[0].items[0]["NegativeKeywords"]["Items"],
+                         ["ремонт", '"цена фильтра"', "вход", "кабинет"])
+        output = self.output.getvalue()
+        self.assertIn("Всего по выбранным минусам · запросов 5, показов 66, кликов 42, "
+                      "расход 103,00 RUB", output)
+        self.assertIn("Дополнительные совпадения · запросов 3, показов 11, кликов 2, "
+                      "расход 3,00 RUB", output)
+        self.assertIn("вход в кабинет · показов 6", output)
+        self.assertIn("«вход», «кабинет»", output)
+        self.assertIn("группа 202", output)
+        self.assertIn("Conversions_1_AUTO — нет данных", output)
+        self.assertIn("Conversions_2_AUTO — есть конверсии", output)
+        self.assertIn("настроить рекламный кабинет", output)
+        self.assertIn("Conversions_1_AUTO — есть конверсии", output)
+        self.assertIn("кабинет рся", output)
+        self.assertNotIn("чужой кабинет", output)
+
+    def test_preview_respects_group_operators_and_warns_about_word_forms(self) -> None:
+        self.rows += ('101\t201\t"""вордстат"""\t2\t2\t1000000\t0\t0\n'
+                      "101\t201\tвордстат сайт\t3\t1\t1000000\t1\t0\n"
+                      "101\t201\tкабинет\t2\t2\t1000000\t0\t0\n"
+                      "101\t201\tзаказать аудит рекламного кабинета\t2\t1\t1000000\t1\t0\n"
+                      "101\t202\tкабинет рся\t3\t1\t1000000\t1\t0\n")
+        self.report("--group", "201", "--phrase", '"вордстат"', "--phrase", "кабинет")
+        self.assertIn("Дополнительные совпадения · запросов 0", self.output.getvalue())
+        self.assertIn("словоформ", self.output.getvalue())
+
+    def test_generalized_phrase_cannot_bypass_candidate_selection(self) -> None:
+        self.rows += ("101\t201\tяндекс метрика вход\t4\t1\t1000000\t0\t0\n"
+                      "101\t201\tкабинет\t2\t1\t1000000\t--\t0\n")
+        for phrase in ("вход", "кабинет"):
+            with (self.subTest(phrase=phrase),
+                  self.assertRaisesRegex(command.DirectFailure, "среди предложенных нет")):
+                self.report("--campaign", "101", "--phrase", phrase, "--apply")
+
+    def test_existing_quoted_negative_does_not_hide_queries_without_clicks(self) -> None:
+        self.client.data["campaigns"][0]["NegativeKeywords"]["Items"].append('"вордстат"')
+        self.rows += ("101\t201\tсайт\t30\t21\t1000000\t0\t0\n"
+                      "101\t201\tвордстат официальный сайт\t2\t0\t0\t--\t0\n")
+        self.report("--campaign", "101", "--phrase", "сайт", "--min-clicks", "20")
+        output = self.output.getvalue()
+        self.assertIn("Дополнительные совпадения · запросов 1, показов 2", output)
+        self.assertIn("вордстат официальный сайт", output)
+        self.assertIn("кавычки фиксируют число слов", output)
+        self.assertIn("Conversions_1_AUTO — нет данных", output)
 
     def test_group_match_shows_its_share_of_campaign_traffic(self) -> None:
         self.rows += ("101\t201\tмонтаж насоса\t2\t1\t5000000\t0\t0\n"

@@ -177,43 +177,25 @@ items_of = phrases.items_of
 # Итоговый список минус-фраз
 # --------------------------------------------------------------------------
 
-def merged(current, wanted, mode: str) -> list:
-    """Каким станет список: добавили, убрали или заменили целиком.
-
-    Порядок сохраняется, повторы снимаются: Директ принимает список с дублями
-    и хранит их, а человеку в предпросмотре одно и то же слово дважды
-    показывать незачем.
-
-    Сравнение при `--remove` идёт по нормализованному виду. Директ возвращает
-    минус-фразу не такой, какой её приняли: `ё` заменяется на `е`, а перед
-    фразой появляется оператор фиксации формы.
-    Дословное сравнение не нашло бы `чертёж` в прочитанном `чертеж`, и
-    команда молча не убрала бы ничего."""
-    if mode == "replace":
-        return _unique(wanted)
-    if mode == "add":
-        known = {_folded(one) for one in current}
-        return _unique(list(current) + [one for one in wanted
-                                        if _folded(one) not in known])
-    unwanted = {_folded(one) for one in wanted}
-    return _unique([one for one in current if _folded(one) not in unwanted])
-
-
 def _folded(phrase: str) -> str:
-    """Минус-фраза в том виде, в каком её сравнивают: без `ё` и без оператора."""
-    text = " ".join(str(phrase).split()).lower().replace("ё", "е")
-    return text[1:] if text[:1] in ("!", "+") else text
+    """Операторы меняют смысл минуса и остаются частью ключа сравнения."""
+    return " ".join(phrase.split()).lower().replace("ё", "е")
 
 
-def _unique(items) -> list:
-    seen, found = set(), []
-    for one in items:
+def merged(current: list[str], wanted: list[str], mode: str) -> list[str]:
+    """Снимаем повторы только среди добавляемых фраз. Старый список не чистим."""
+    if mode == "remove":
+        unwanted = {_folded(one) for one in wanted}
+        return [one for one in current if _folded(one) not in unwanted]
+
+    result = [] if mode == "replace" else list(current)
+    seen = {_folded(one) for one in result}
+    for one in wanted:
         key = _folded(one)
-        if key in seen:
-            continue
-        seen.add(key)
-        found.append(one)
-    return found
+        if key not in seen:
+            seen.add(key)
+            result.append(one)
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -229,7 +211,7 @@ def conversion_columns(rows) -> list:
         raise DirectFailure(
             "В отчёте нет Conversions или столбцов вида Conversions_513923501_AUTO. "
             "Закажите отчёт `search_queries` с `--goals` и выбранными пользователем "
-            "целями. Без конверсий предлагать минус-фразы нельзя.")
+            "целями. Для отбора кандидатов по статистике нужны данные о конверсиях.")
     return found
 
 
@@ -500,33 +482,41 @@ def conflicts(client: Client, account: str, accounts: Accounts,
     return 0
 
 
-def suggest_negatives(rows: list, *, columns: list[str], common: dict, local: dict,
-                      min_clicks: int = 0, min_cost: float = 0.0,
-                      in_micros: bool = True) -> tuple[list, list]:
-    """Одна сумма на запрос в выбранной области. Совпадения с текущими
-    настройками показываем отдельно и никогда не передаём в запись."""
-    rolled, excluded = {}, set()
-    by_group = {str(gid): index for gid, index in local.items()}
+def query_totals(rows: list[dict], columns: list[str], by_group: dict,
+                 in_micros: bool) -> tuple[dict, set]:
+    """Трафик по группам и цели с конверсиями или пропусками по одному запросу."""
+    groups, risks = {}, set()
     for row in rows:
-        query = row[QUERY_COLUMN].strip()
         gid = str(row.get("AdGroupId") or "").strip()
         if "AdGroupId" in row and gid not in by_group:
             raise DirectFailure(f"Не удалось проверить группу отчёта «{gid or 'без ID'}».")
-        groups = rolled.setdefault(query, {})
         found = groups.setdefault(gid, {name: 0 for name in REPORT_NUMBERS})
         for name in columns:
             value = _number(row.get(name), where=name, missing=None)
             if value is not None and value < 0:
                 raise DirectFailure(f"В отчёте отрицательное число конверсий в столбце {name}.")
             if value is None or value > 0:
-                excluded.add(query)
+                risks.add((gid, name, value is None))
         for name in ("Impressions", "Clicks"):
             found[name] += int(_number(row.get(name), where=name))
         found["Cost"] += micros(row.get("Cost"), in_micros=in_micros)
+    return groups, risks
 
-    candidates, review = [], []
+
+def suggest_negatives(rows: list, *, columns: list[str], common: dict, local: dict,
+                      selected: list[str], min_clicks: int = 0, min_cost: float = 0.0,
+                      in_micros: bool = True) -> tuple[list, list, list]:
+    """Одна сумма на запрос. Пороги действуют только при отборе кандидатов."""
+    by_group = {str(gid): index for gid, index in local.items()}
+    by_query: dict[str, list[dict]] = {}
+    for row in rows:
+        by_query.setdefault(row[QUERY_COLUMN].strip(), []).append(row)
+
+    candidates, review, coverage = [], [], []
+    proposed = phrases.negative_index({text: [] for text in selected})
     threshold = int(round(min_cost * 1_000_000))
-    for query, groups in rolled.items():
+    for query, entries in by_query.items():
+        groups, risks = query_totals(entries, columns, by_group, in_micros)
         numbers = {name: sum(part[name] for part in groups.values()) for name in REPORT_NUMBERS}
         matches = []
         for gid in [None, *groups]:
@@ -543,23 +533,39 @@ def suggest_negatives(rows: list, *, columns: list[str], common: dict, local: di
         if matches:
             if numbers["Clicks"] or numbers["Cost"]:
                 review.append({"query": query, **numbers, "matches": matches})
-        elif (query not in excluded and numbers["Clicks"] >= min_clicks
-              and numbers["Cost"] >= threshold):
+        elif not risks and numbers["Clicks"] >= min_clicks and numbers["Cost"] >= threshold:
             candidates.append({"query": query, **numbers})
-    for section in (candidates, review):
+
+        # Проверяем весь срез, включая запросы вне обоих списков выше.
+        if not proposed:
+            continue
+        hits = [f"«{text}»" for text, _, reason in phrases.negative_hits(query, proposed)
+                if not reason]
+        if not hits:
+            continue
+        notes = ["Совпадение с " + ", ".join(hits)]
+        for gid, name, missing in sorted(risks):
+            where = f"группа {gid}, " if gid else ""
+            notes.append(f"{where}{name} — " + ("нет данных" if missing else "есть конверсии"))
+        if matches:
+            notes.append("Уже в настройках " + ", ".join(matches))
+        coverage.append({"query": query, **numbers, "matches": notes})
+    for section in (candidates, review, coverage):
         section.sort(key=lambda one: (-one["Cost"], -one["Clicks"], one["query"]))
-    return candidates, review
+    return candidates, review, coverage
 
 
-def report_lines(found: list, title: str, currency: str = "") -> list:
+def report_total(found: list, title: str, currency: str) -> str:
     """Суммы запросов одного раздела независимо от числа совпадений."""
     cost = sum(one["Cost"] for one in found)
     clicks = sum(one["Clicks"] for one in found)
     shows = sum(one["Impressions"] for one in found)
-    lines = [
-        f"{title} · запросов {len(found)}, показов {shows}, кликов "
-        f"{clicks}, расход {format_api(cost, currency)}."
-    ]
+    return (f"{title} · запросов {len(found)}, показов {shows}, кликов "
+            f"{clicks}, расход {format_api(cost, currency)}.")
+
+
+def report_lines(found: list, title: str, currency: str = "") -> list:
+    lines = [report_total(found, title, currency)]
     for one in found:
         lines.append(
             f"  {one['query']} · показов {one['Impressions']}, кликов "
@@ -1241,7 +1247,7 @@ def add_mode(step) -> None:
     mode.add_argument("--add", dest="mode", action="store_const", const="add",
                       default="add", help="добавить к тому, что есть (умолчание)")
     mode.add_argument("--remove", dest="mode", action="store_const",
-                      const="remove", help="убрать названное")
+                      const="remove", help="убрать названное, у фраз укажите операторы как в кабинете")
     mode.add_argument("--replace", dest="mode", action="store_const",
                       const="replace", help="заменить список целиком")
 
@@ -1355,7 +1361,8 @@ def build_parser() -> Parser:
     scope.add_argument("--group", type=int)
     from_report = negative.add_parser(
         "from-report", parents=[common],
-        help="предложить минус-фразы по отчёту поисковых запросов")
+        help="отобрать запросы по статистике и проверить охват выбранных минус-фраз",
+        description="Отбор по статистике. Для выбора минуса по смыслу изучите весь отчёт.")
     from_report.add_argument("--report", metavar="ФАЙЛ", required=True,
                              type=Path,
                              help="выгрузка SEARCH_QUERY_PERFORMANCE_REPORT в TSV")
@@ -1370,7 +1377,7 @@ def build_parser() -> Parser:
                              help="деньги в отчёте в валюте, а не в микро — "
                                   "так выгружает интерфейс кабинета")
     from_report.add_argument("--phrase", action="append", default=[],
-                             help="какие из предложенных запросов минусовать")
+                             help="проверить охват кандидата и добавить его при --apply")
     # Только добавление одобренных кандидатов. Список целиком здесь не заменяют.
     from_report.set_defaults(mode="add")
 
@@ -1484,9 +1491,9 @@ def from_report(client: Client, account: str, accounts: Accounts,
         warn("Без AdGroupId проверены только минусы кампании и её наборов.")
     warn("Столбцы конверсий: " + ", ".join(columns)
          + ". В кандидаты попадают только запросы с явным нулём по всем столбцам.")
-    found, review = suggest_negatives(
-        rows, columns=columns, min_clicks=args.min_clicks, min_cost=args.min_cost,
-        common=common, local=local, in_micros=not args.money_in_currency)
+    found, review, coverage = suggest_negatives(
+        rows, columns=columns, selected=args.phrase, common=common, local=local,
+        min_clicks=args.min_clicks, min_cost=args.min_cost, in_micros=not args.money_in_currency)
     cabinet = accounts.by_login(account)
     currency = cabinet.currency if cabinet else ""
     if review:
@@ -1497,14 +1504,16 @@ def from_report(client: Client, account: str, accounts: Accounts,
     for line in report_lines(found, "Кандидаты без конверсий", currency):
         warn(line)
     if not args.phrase:
-        warn("Записи нет. Выбрать кандидата можно через --phrase.")
+        warn("Записи нет. Сравните варианты минус-фраз по полному отчёту. "
+             "Охват кандидата можно проверить через --phrase.")
         return None
     # Минусуется только предложенное. Иначе команда — обычная запись
     # минус-фраз, притворившаяся работой по отчёту: опечатка в `--phrase`
     # уходит в кабинет без единого показателя за ней, а запрос, отсеянный
     # порогом или конверсией, минусуется вопреки тому, за что его отсеяли.
     offered = {one["query"] for one in found}
-    unknown = [one for one in args.phrase if one not in offered]
+    selected = dict.fromkeys(args.phrase)
+    unknown = [one for one in selected if one not in offered]
     if unknown:
         raise DirectFailure(
             "Этих запросов среди предложенных нет: "
@@ -1516,6 +1525,12 @@ def from_report(client: Client, account: str, accounts: Accounts,
     wanted = merged(current, args.phrase, args.mode)
     if wanted == current:
         raise DirectFailure("Список минус-фраз не меняется.")
+    extra = [row for row in coverage if row["query"] not in selected]
+    warn("Учтены только буквальные совпадения в отчёте. "
+         "Другие словоформы и риск потери клиентов проверьте по полному отчёту.")
+    warn(report_total(coverage, "Всего по выбранным минусам", currency))
+    for line in report_lines(extra, "Дополнительные совпадения", currency):
+        warn(line)
     # Тот же список, из которого собрана замена, — и здесь: путь другой, а
     # запись та же, массивом целиком. Отчёт этого не меняет.
     source = {"NegativeKeywords": current}
