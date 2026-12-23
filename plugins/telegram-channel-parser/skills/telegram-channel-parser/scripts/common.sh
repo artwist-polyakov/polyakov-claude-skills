@@ -185,7 +185,8 @@ parse_common_params() {
             --before)      BEFORE="$2"; shift 2 ;;
             --after-date)  AFTER_DATE="$2"; shift 2 ;;
             --query)       QUERY="$2"; shift 2 ;;
-            --sort)        SORT_BY="$2"; shift 2 ;;
+            --sort)        SORT_BY="${2:?--sort requires a value}"; shift 2 ;;
+            --sort=*)      SORT_BY="${1#*=}"; shift ;;
             --csv)         CSV_OUT="$2"; shift 2 ;;
             --period)      PERIOD="$2"; shift 2 ;;
             *)             shift ;;

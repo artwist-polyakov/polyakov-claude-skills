@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Top posts by views, forwards, or reactions (шер-парад)
-# Usage: bash scripts/top_posts.sh --channel <username> [--limit 50] [--sort views|forwards|reactions]
+# Usage: bash scripts/top_posts.sh --channel <username> [--limit 50] [--sort views|reactions]
 
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -10,6 +9,15 @@ load_config
 parse_common_params "$@"
 require_channel
 
+case "$SORT_BY" in
+    views|view)               _sort_col=3 ;;
+    reactions|reaction|react) _sort_col=4 ;;
+    *)
+        echo "Error: unsupported --sort '$SORT_BY'. Use views or reactions." >&2
+        exit 1
+        ;;
+esac
+
 _cache_dir=$(cache_dir_for_channel "$CHANNEL")
 _posts_file="$_cache_dir/posts.tsv"
 
@@ -18,13 +26,6 @@ if [ ! -s "$_posts_file" ]; then
     echo "Fetching posts..." >&2
     fetch_channel_pages "$CHANNEL" "$LIMIT" "" "" > "$_posts_file"
 fi
-
-# Determine sort column: $3=views, $4=reactions
-case "$SORT_BY" in
-    views|view)                        _sort_col=3 ;;
-    reactions|reaction|react)          _sort_col=4 ;;
-    *)                                 _sort_col=3 ;;
-esac
 
 echo "=== Top posts by $SORT_BY for @$CHANNEL ==="
 echo "rank	id	date	views	reactions	fwd_from	fwd_link	text	media_url"

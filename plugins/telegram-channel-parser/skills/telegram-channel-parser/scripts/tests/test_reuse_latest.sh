@@ -10,7 +10,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 # Изолируем и конфигурацию, и сохранённые страницы; подменяем только сеть.
 mkdir -p "$TMP_DIR/scripts" "$TMP_DIR/fixtures"
 cp "$SCRIPT_DIR/common.sh" "$SCRIPT_DIR/parse_tg_posts.awk" \
-    "$SCRIPT_DIR/digest_json.sh" "$SCRIPT_DIR/compare_channels.sh" "$SCRIPT_DIR/fetch_posts.sh" "$TMP_DIR/scripts/"
+    "$SCRIPT_DIR/digest_json.sh" "$SCRIPT_DIR/compare_channels.sh" "$SCRIPT_DIR/fetch_posts.sh" \
+    "$SCRIPT_DIR/top_posts.sh" "$TMP_DIR/scripts/"
 export TG_TEST_FIXTURES="$TMP_DIR/fixtures"
 export TG_TEST_REQUESTS="$TMP_DIR/requests"
 cat >> "$TMP_DIR/scripts/common.sh" <<'EOF'
@@ -94,6 +95,25 @@ expect_fetch_ids '106 103 98 96 93' --limit 5
 expect_requests history 'history?before=98'
 expect_fetch_ids '106 103 98 96' --limit 9 --after-date "${today%%T*}"
 expect_requests history 'history?before=98'
+
+# Проверяем с готовым кешем и без него, до первого запроса.
+expect_invalid_sort() {
+    local channel="$1"
+    shift
+    if bash "$TMP_DIR/scripts/top_posts.sh" --channel "$channel" "$@" \
+        > "$TMP_DIR/result" 2> "$TMP_DIR/stderr"; then
+        fail "принята неверная сортировка $*"
+    fi
+    [ ! -s "$TMP_DIR/result" ] || fail "выведен топ для $*"
+    grep -Fq -- '--sort' "$TMP_DIR/stderr" || fail "нет ошибки о сортировке $*"
+}
+: > "$TG_TEST_REQUESTS"
+expect_invalid_sort history --sort shares
+expect_invalid_sort history --sort forwards
+expect_invalid_sort unseen --sort=shares
+expect_invalid_sort unseen --sort typo
+expect_invalid_sort unseen --sort
+[ ! -s "$TG_TEST_REQUESTS" ] || fail "запрос при неверной сортировке"
 
 for command in digest_json compare_channels; do
     # Два канала, достаточно первой страницы: по одному запросу на каждый.
