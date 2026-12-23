@@ -3,51 +3,16 @@
 set -e
 
 TEST_DIR="$(cd "$(dirname "$0")" && pwd)"
-SCRIPT_DIR="$(cd "$TEST_DIR/.." && pwd)"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tg_latest_test.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-# Изолируем и конфигурацию, и сохранённые страницы; подменяем только сеть.
-mkdir -p "$TMP_DIR/scripts" "$TMP_DIR/fixtures"
-cp "$SCRIPT_DIR/common.sh" "$SCRIPT_DIR/parse_tg_posts.awk" \
-    "$SCRIPT_DIR/digest_json.sh" "$SCRIPT_DIR/compare_channels.sh" "$SCRIPT_DIR/fetch_posts.sh" "$TMP_DIR/scripts/"
-export TG_TEST_FIXTURES="$TMP_DIR/fixtures"
-export TG_TEST_REQUESTS="$TMP_DIR/requests"
-cat >> "$TMP_DIR/scripts/common.sh" <<'EOF'
-
-tg_fetch() {
-    local page="${1#"$TG_BASE_URL/"}"
-    printf '%s\n' "$page" >> "$TG_TEST_REQUESTS"
-    [ -f "$TG_TEST_FIXTURES/$page" ] || return 22
-    cat "$TG_TEST_FIXTURES/$page"
-}
-EOF
-
-fail() {
-    echo "FAIL: $*" >&2
-    exit 1
-}
-
-page() {
-    printf '<span class="tgme_header_counter">%s</span>\n' "$2" > "$TG_TEST_FIXTURES/$1"
-}
-
-post() {
-    cat >> "$TG_TEST_FIXTURES/$1" <<EOF
-<div data-post="channel/$2">
-<time datetime="$3"></time>
-<span class="tgme_widget_message_views">$4</span>
-<div class="tgme_widget_message_text">$5</div>
-</div>
-EOF
-}
+. "$TEST_DIR/helpers.sh"
 
 run_command() {
     : > "$TG_TEST_REQUESTS"
+    local status=0
     bash "$TMP_DIR/scripts/$command.sh" --channels "$1" --limit "${2:-1}" \
-        --period today --csv "$TMP_DIR/digest.json" > "$TMP_DIR/result" 2> "$TMP_DIR/stderr" || {
+        --period today --csv "$TMP_DIR/digest.json" > "$TMP_DIR/result" 2> "$TMP_DIR/stderr" || status=$?
+    [ "$status" = "${3:-0}" ] || {
         cat "$TMP_DIR/stderr" >&2
-        fail "$command завершился с ошибкой"
+        fail "$command завершился с кодом $status"
     }
     if [ "$command" = digest_json ]; then
         cp "$TMP_DIR/digest.json" "$TMP_DIR/result"
@@ -69,7 +34,7 @@ expect_subscribers() {
     grep -Eq "$pattern" "$TMP_DIR/result" || fail "$command: неверное число подписчиков @$1"
 }
 
-today="$(date +%Y-%m-%d)T12:00:00+00:00"
+today="$(date -u +%Y-%m-%d)T12:00:00+00:00"
 old="2000-01-01T12:00:00+00:00"
 
 expect_fetch_ids() {
@@ -83,6 +48,7 @@ expect_fetch_ids() {
 
 # В веб-превью каждая страница идёт от старых постов к новым, ID бывают с пропусками.
 command=fetch_posts
+page history 100 98
 for id in 98 103 106; do post history "$id" "$today" 100 text; done
 post 'history?before=98' 89 "$old" 100 text
 post 'history?before=98' 93 "$old" 100 text
@@ -94,6 +60,36 @@ expect_fetch_ids '106 103 98 96 93' --limit 5
 expect_requests history 'history?before=98'
 expect_fetch_ids '106 103 98 96' --limit 9 --after-date "${today%%T*}"
 expect_requests history 'history?before=98'
+expect_fetch_ids '96 93 89' --limit 20 --before 98
+expect_requests 'history?before=98'
+
+# Повтор страницы вместо конца истории не должен выдавать дубли за успех.
+page 'history?before=98' 100 98
+post 'history?before=98' 98 "$today" 100 duplicate
+if bash "$TMP_DIR/scripts/fetch_posts.sh" --channel history --limit 10 > "$TMP_DIR/result" 2> "$TMP_DIR/stderr"; then
+    fail "повтор страницы принят за корректную историю"
+fi
+grep -Fq 'repeated page' "$TMP_DIR/stderr" || fail "нет ошибки о повторе страницы"
+[ ! -s "$TMP_DIR/result" ] || fail "выведена неполная история после ошибки"
+
+# Проверяем с готовым кешем и без него, до первого запроса.
+expect_invalid_sort() {
+    local channel="$1"
+    shift
+    if bash "$TMP_DIR/scripts/top_posts.sh" --channel "$channel" "$@" \
+        > "$TMP_DIR/result" 2> "$TMP_DIR/stderr"; then
+        fail "принята неверная сортировка $*"
+    fi
+    [ ! -s "$TMP_DIR/result" ] || fail "выведен топ для $*"
+    grep -Fq -- '--sort' "$TMP_DIR/stderr" || fail "нет ошибки о сортировке $*"
+}
+: > "$TG_TEST_REQUESTS"
+expect_invalid_sort history --sort shares
+expect_invalid_sort history --sort forwards
+expect_invalid_sort unseen --sort=shares
+expect_invalid_sort unseen --sort typo
+expect_invalid_sort unseen --sort
+[ ! -s "$TG_TEST_REQUESTS" ] || fail "запрос при неверной сортировке"
 
 for command in digest_json compare_channels; do
     # Два канала, достаточно первой страницы: по одному запросу на каждый.
@@ -102,7 +98,7 @@ for command in digest_json compare_channels; do
         post "$channel" 29 "$old" 100 old
         post "$channel" 30 "$today" 300 first
     done
-    run_command alpha,beta
+    run_command $'alpha, @Alpha,\n https://t.me/s/beta/?before=2'
     expect_requests alpha beta
     expect_subscribers alpha 100
     expect_subscribers beta 100
@@ -121,7 +117,7 @@ for command in digest_json compare_channels; do
     fi
 
     # Для двух постов нужна вторая страница; сведения берутся с первой.
-    page alpha 102
+    page alpha 102 30
     post alpha 30 "$today" 300 latest
     page 'alpha?before=30' 999
     post 'alpha?before=30' 19 "$old" 50 old
@@ -138,7 +134,8 @@ for command in digest_json compare_channels; do
 
     # После неудачного запроса прежние сведения и посты не возвращаются.
     rm "$TG_TEST_FIXTURES/alpha"
-    run_command alpha
+    run_command alpha 1 1
+    grep -Fq 'alpha' "$TMP_DIR/stderr" || fail "не указан недоступный канал"
     expect_requests alpha
     if [ "$command" = digest_json ]; then
         grep -Fxq '{"posts":[],"channels":{}}' "$TMP_DIR/result" || fail "дайджест вернул прежние данные после ошибки загрузки"

@@ -1,13 +1,13 @@
-#!/usr/bin/awk -f
 # parse_tg_posts.awk — extract posts from Telegram web preview HTML
+# Usage: LC_ALL=C awk -f count.awk -f text.awk -f parse_tg_posts.awk page.html
 # Output: id \t date \t views \t reactions \t fwd_from \t fwd_link \t text_html \t media_url
 #
-# Note: t.me/s/ does NOT expose share/forward COUNTS (only available via MTProto).
+# The public web preview does not include a forward count.
 # fwd_from = channel name this post was forwarded from (empty if original)
 # fwd_link = link to original post (empty if original)
 # media_url = first image/video thumbnail URL (empty if no media)
 
-BEGIN { OFS = "\t"; id = ""; date = ""; views = ""; text = ""; reactions = 0; fwd_from = ""; fwd_link = ""; media_url = ""; text_depth = 0; text_done = 0; unsupported = 0 }
+BEGIN { OFS = "\t" }
 
 function has_class(tag, name,    classes) {
     if (!match(tag, /class="[^"]*"/)) return 0
@@ -53,45 +53,40 @@ function print_post(    body) {
     print id, date, views, (reactions == 0 ? "" : reactions), fwd_from, fwd_link, body, media_url
 }
 
-function clean_text(t) {
-    gsub(/[\t\n\r]+/, " ", t)
-    # Convert tg_spoiler class
-    gsub(/class="tg_spoiler"/, "class=\"tg-spoiler\"", t)
-    # Preserve spoiler spans, remove all other spans
-    gsub(/<span[^>]*tg-spoiler[^>]*>/, "<!SPOILER>", t)
-    gsub(/<\/?span[^>]*>/, "", t)
-    gsub(/<!SPOILER>/, "<span class=\"tg-spoiler\">", t)
-    # Ensure spoiler spans are closed
-    {
-        _open = 0; _close = 0
-        _tmp = t
-        while (match(_tmp, /<span[^>]*>/)) { _open++; _tmp = substr(_tmp, RSTART + RLENGTH) }
-        _tmp = t
-        while (match(_tmp, /<\/span>/)) { _close++; _tmp = substr(_tmp, RSTART + RLENGTH) }
-        while (_close < _open) { t = t "</span>"; _close++ }
+function clean_text(t,    body, tag, depth, spoiler, pre) {
+    while (match(t, /<[^>]+>/)) {
+        body = body substr(t, 1, RSTART - 1)
+        tag = substr(t, RSTART, RLENGTH)
+        t = substr(t, RSTART + RLENGTH)
+
+        # Keep a spoiler's own closing tag even when ordinary spans are nested.
+        if (tag ~ /^<(span|tg-spoiler)[ >]/) {
+            spoiler[++depth] = tag ~ /tg[-_]spoiler/
+            if (!spoiler[depth]) continue
+            tag = "<span class=\"tg-spoiler\">"
+        } else if (tag == "</span>" || tag == "</tg-spoiler>") {
+            if (!depth || !spoiler[depth--]) continue
+            tag = "</span>"
+        }
+        if (tag ~ /^<pre[ >]/) pre++
+        if (tag == "</pre>") pre--
+        gsub(/ (style|dir|onclick)="[^"]*"/, "", tag)
+        body = body tag
     }
-    # Ensure pre tags are closed
-    {
-        _open = 0; _close = 0
-        _tmp = t
-        while (match(_tmp, /<pre[^>]*>/)) { _open++; _tmp = substr(_tmp, RSTART + RLENGTH) }
-        _tmp = t
-        while (match(_tmp, /<\/pre>/)) { _close++; _tmp = substr(_tmp, RSTART + RLENGTH) }
-        while (_close < _open) { t = t "</pre>"; _close++ }
-    }
-    # Clean leftover attrs except href and class
-    gsub(/ style="[^"]*"/, "", t)
-    gsub(/ dir="[^"]*"/, "", t)
-    # Normalize whitespace
+    t = body t
+    while (depth > 0) if (spoiler[depth--]) t = t "</span>"
+    while (pre-- > 0) t = t "</pre>"
     gsub(/[[:space:]]+/, " ", t)
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
     return t
 }
 
-/data-post=/ {
+match($0, /<div [^>]*data-post="[^"]+"[^>]*>/) {
+    header = substr($0, RSTART, RLENGTH)
     print_post()
     id = ""; date = ""; views = ""; text = ""; reactions = 0; fwd_from = ""; fwd_link = ""; media_url = ""; text_depth = 0; text_done = 0; unsupported = 0
-    post_path = $0
+    if (has_class(header, "service_message")) next
+    post_path = header
     sub(/.*data-post="/, "", post_path)
     sub(/".*/, "", post_path)
     tmp = post_path
@@ -99,51 +94,35 @@ function clean_text(t) {
     if (tmp ~ /^[0-9]+$/) id = tmp
 }
 
-id != "" && /datetime="/ && date == "" {
-    tmp = $0
-    sub(/.*datetime="/, "", tmp)
-    sub(/".*/, "", tmp)
-    date = tmp
+# The post footer comes after any reply or quote.
+id != "" && /<time [^>]*datetime="/ {
+    date = $0
+    sub(/.*datetime="/, "", date)
+    sub(/".*/, "", date)
 }
 
-id != "" && /tgme_widget_message_views/ {
-    tmp = $0
-    sub(/.*tgme_widget_message_views[^>]*>/, "", tmp)
-    sub(/<.*/, "", tmp)
-    gsub(/[[:space:]]/, "", tmp)
-    if (tmp != "" && views == "") views = tmp
+id != "" && match($0, /<span [^>]*tgme_widget_message_views[^>]*>/) {
+    views = substr($0, RSTART + RLENGTH)
+    sub(/<.*/, "", views)
 }
 
-# Forwarded from — extract source channel name and link
-id != "" && /tgme_widget_message_forwarded_from_name/ && fwd_from == "" {
-    tmp = $0
-    # Extract link: href="https://t.me/channel/123"
-    link = tmp
-    if (match(link, /href="[^"]+"/)) {
-        link = substr(link, RSTART + 6, RLENGTH - 7)
-        fwd_link = link
-    }
-    # Extract name from <span dir="auto">Name</span>
-    sub(/.*<span[^>]*>/, "", tmp)
-    sub(/<\/span>.*/, "", tmp)
+# A signature after the source name belongs to the author.
+id != "" && match($0, /<(a|span) [^>]*tgme_widget_message_forwarded_from_name[^>]*>/) {
+    tag = substr($0, RSTART, RLENGTH)
+    tmp = substr($0, RSTART + RLENGTH)
+    if (match(tag, /href="[^"]+"/)) fwd_link = substr(tag, RSTART + 6, RLENGTH - 7)
+    sub(/<\/(span|a)>.*/, "", tmp)
+    tmp = plain_text(tmp)
     gsub(/[[:space:]]+/, " ", tmp)
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", tmp)
     if (tmp != "") fwd_from = tmp
 }
 
-# Media — extract first image URL from background-image:url('...')
-id != "" && /tgme_widget_message_photo_wrap/ && media_url == "" {
-    tmp = $0
-    if (match(tmp, /background-image:url\('[^']+'\)/)) {
-        media_url = substr(tmp, RSTART + 22, RLENGTH - 24)
-    }
-}
-
-# Video thumbnail
-id != "" && /tgme_widget_message_video_thumb/ && media_url == "" {
-    tmp = $0
-    if (match(tmp, /background-image:url\('[^']+'\)/)) {
-        media_url = substr(tmp, RSTART + 22, RLENGTH - 24)
+# Other tags on the same line can contain emoji or reply thumbnails.
+id != "" && media_url == "" && match($0, /<[^>]*tgme_widget_message_(photo_wrap|video_thumb)[^>]*>/) {
+    tag = substr($0, RSTART, RLENGTH)
+    if (match(tag, /background-image:url\('[^']+'\)/)) {
+        media_url = substr(tag, RSTART + 22, RLENGTH - 24)
     }
 }
 
@@ -151,11 +130,15 @@ id != "" { collect_text($0) }
 
 id != "" && /tgme_reaction/ {
     tmp = $0
-    while (match(tmp, /<\/i>[0-9]+/)) {
-        val = substr(tmp, RSTART, RLENGTH)
-        sub(/<\/i>/, "", val)
-        if (val + 0 > 0) reactions = reactions + val
+    while (match(tmp, /<span [^>]*>/)) {
+        tag = substr(tmp, RSTART, RLENGTH)
         tmp = substr(tmp, RSTART + RLENGTH)
+        if (!has_class(tag, "tgme_reaction")) continue
+        # The count follows the emoji, including custom emoji and paid stars.
+        val = tmp
+        sub(/<\/span>.*/, "", val)
+        sub(/.*>/, "", val)
+        reactions += parse_count(val)
     }
 }
 

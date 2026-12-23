@@ -4,16 +4,14 @@
  * Usage:
  * 1. Agent runs: bash scripts/digest_json.sh --period today
  * 2. Script outputs JSON: { posts: [...], channels: {...} }
- * 3. Agent reads this template, replaces __DIGEST_DATA__ with the JSON
+ * 3. Agent replaces the data placeholder below with the JSON
  * 4. Renders as React artifact
  */
 
 import { useState, useMemo } from "react";
 
-// __DIGEST_DATA__ — agent replaces this line with JSON from digest_json.sh
 const _data: { posts: Post[]; channels: Record<string, { title: string; subscribers: string }> } = __DIGEST_DATA__;
 const POSTS_DATA = _data.posts;
-const CHANNELS = _data.channels;
 
 interface Post {
   id: string;
@@ -33,7 +31,7 @@ const PERIOD_LABELS: Record<Period, string> = {
   "24h": "24ч",
   today: "Сегодня",
   week: "Неделя",
-  month: "Месяц",
+  month: "30 дней",
   all: "Все",
 };
 
@@ -63,13 +61,13 @@ function timeAgo(dateStr: string): string {
 
 function filterByPeriod(posts: Post[], period: Period): Post[] {
   if (period === "all") return posts;
-  const now = new Date();
   const cutoff = new Date();
-  switch (period) {
-    case "24h": cutoff.setHours(now.getHours() - 24); break;
-    case "today": cutoff.setHours(0, 0, 0, 0); break;
-    case "week": cutoff.setDate(now.getDate() - 7); break;
-    case "month": cutoff.setMonth(now.getMonth() - 1); break;
+  if (period === "24h") {
+    cutoff.setUTCHours(cutoff.getUTCHours() - 24);
+  } else {
+    const days = { today: 1, week: 7, month: 30 }[period];
+    cutoff.setUTCHours(0, 0, 0, 0);
+    cutoff.setUTCDate(cutoff.getUTCDate() - days + 1);
   }
   return posts.filter((p) => new Date(p.date) >= cutoff);
 }
@@ -142,7 +140,7 @@ function PostRow({ post }: { post: Post }) {
 }
 
 export default function TelegramDigest() {
-  const [period, setPeriod] = useState<Period>("today");
+  const [period, setPeriod] = useState<Period>("all");
   const [channelFilter, setChannelFilter] = useState<string>("all");
 
   const allChannels = useMemo(() => [...new Set(POSTS_DATA.map((p) => p.channel))], []);
@@ -152,7 +150,7 @@ export default function TelegramDigest() {
     if (channelFilter !== "all") {
       posts = posts.filter((p) => p.channel === channelFilter);
     }
-    return posts.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return posts;
   }, [period, channelFilter]);
 
   return (
