@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: bash scripts/top_posts.sh --channel <username> [--limit 50] [--sort views|reactions]
 
-set -e
+set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/common.sh"
 
@@ -18,65 +18,16 @@ case "$SORT_BY" in
         ;;
 esac
 
-_cache_dir=$(cache_dir_for_channel "$CHANNEL")
-_posts_file="$_cache_dir/posts.tsv"
-
-# Ensure we have posts
-if [ ! -s "$_posts_file" ]; then
-    echo "Fetching posts..." >&2
-    fetch_channel_pages "$CHANNEL" "$LIMIT" "" "" > "$_posts_file"
-fi
-
+fetch_channel_posts
 echo "=== Top posts by $SORT_BY for @$CHANNEL ==="
 echo "rank	id	date	views	reactions	fwd_from	fwd_link	text	media_url"
 
-# Normalize K/M values and sort numerically descending
-awk -F'\t' -v col="$_sort_col" '
-{
-    val = $col
-    gsub(/[[:space:]]/, "", val)
-    multiplier = 1
-    if (val ~ /[Kk]$/) { sub(/[Kk]$/, "", val); multiplier = 1000 }
-    if (val ~ /[Mm]$/) { sub(/[Mm]$/, "", val); multiplier = 1000000 }
-    # Handle decimal
-    if (val ~ /\./) {
-        norm = val * multiplier
-    } else {
-        norm = val * multiplier
-    }
-    if (norm == "" || norm == 0) norm = 0
-    printf "%d\t%s\n", norm, $0
-}
-' "$_posts_file" | sort -t'	' -k1 -nr | head -n "${LIMIT:-20}" | awk -F'\t' '
-{
-    # Remove the prepended sort key, add rank
-    printf "%d\t", NR
-    for (i = 2; i <= NF; i++) {
-        printf "%s%s", $i, (i < NF ? "\t" : "\n")
-    }
-}
-'
+# Preserve the original TSV row and use the newest ID to break ties.
+awk -F'\t' -v col="$_sort_col" -f "$SCRIPT_DIR/count.awk" -f - "$_posts_file" <<'AWK' |
+{ printf "%.0f\t%s\n", parse_count($col), $0 }
+AWK
+    sort -t $'\t' -k1,1nr -k2,2nr |
+    awk '{ sub(/^[^\t]*\t/, ""); print NR "\t" $0 }' > "$_cache_dir/top.tsv"
 
-# Engagement summary
-# TSV cols: $1=id $2=date $3=views $4=reactions
-echo "" >&2
-echo "--- Engagement summary ---" >&2
-awk -F'\t' '
-{
-    gsub(/[[:space:]]/, "", $3)
-    gsub(/[[:space:]]/, "", $4)
-    v = $3; r = $4
-    if (v ~ /[Kk]$/) { sub(/[Kk]$/, "", v); v = v * 1000 }
-    if (v ~ /[Mm]$/) { sub(/[Mm]$/, "", v); v = v * 1000000 }
-    if (r + 0 > 0) total_r += r
-    total_views += v
-    n++
-}
-END {
-    if (n > 0) {
-        printf "Posts: %d | Avg views: %d | Avg reactions: %d", n, total_views/n, total_r/n
-        if (total_views > 0) printf " | Reaction rate: %.1f%%", (total_r/total_views)*100
-        printf "\n"
-    }
-}
-' "$_posts_file" >&2
+print_tsv_head "$_cache_dir/top.tsv"
+summarize_posts "$_posts_file" top >&2

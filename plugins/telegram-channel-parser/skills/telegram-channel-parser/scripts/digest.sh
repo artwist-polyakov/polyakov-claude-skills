@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Digest: collect fresh posts from multiple channels for a time period
-# Usage: bash scripts/digest.sh --channels "ch1,ch2,ch3" --period today
+# Usage: bash scripts/digest.sh --channels "ch1,ch2,ch3" --period today [--limit 50]
 # Or:    bash scripts/digest.sh --period yesterday  (uses TG_CHANNELS from config)
 
 set -e
@@ -8,72 +8,55 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/common.sh"
 
 load_config
+DEFAULT_LIMIT=50
 parse_common_params "$@"
 require_channels
 
-# Default period
-if [ -z "$PERIOD" ]; then
-    PERIOD="today"
-fi
-
-# Convert period to after_date
+PERIOD="${PERIOD:-today}"
 _after_date=$(period_to_after_date "$PERIOD")
-if [ -z "$_after_date" ]; then
-    echo "Error: invalid --period '$PERIOD'. Use: today, yesterday, week, or N (days)." >&2
-    exit 1
-fi
-
-echo "=== Telegram Digest: $PERIOD (since $_after_date) ==="
+echo "=== Telegram Digest: $PERIOD ($_after_date UTC) ==="
 echo ""
 
-# Process each channel
-_old_ifs="$IFS"
-IFS=','
-for _channel in $CHANNELS; do
-    # Trim whitespace
-    _channel=$(echo "$_channel" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-
-    if [ -z "$_channel" ]; then
-        continue
-    fi
-
-    echo "--- @$_channel ---"
-
-    # Fetch posts with date filter
+_status=0
+for _channel in "${CHANNEL_LIST[@]}"; do
     _cache_dir=$(cache_dir_for_channel "$_channel")
     _digest_file="$_cache_dir/digest_${PERIOD}.tsv"
-
-    _result=$(fetch_channel_pages "$_channel" "50" "" "$_after_date" 2>/dev/null) || true
-
-    if [ -z "$_result" ]; then
+    if ! fetch_channel_pages "$_channel" "$LIMIT" "" "$_after_date" > "$_digest_file"; then
+        echo "Error: could not fetch @$_channel" >&2
+        _status=1
+        continue
+    fi
+    echo "--- @$_channel ---"
+    if [ ! -s "$_digest_file" ]; then
         echo "(no posts for this period)"
         echo ""
         continue
     fi
 
-    echo "$_result" > "$_digest_file"
-
-    _count=$(echo "$_result" | wc -l | tr -d ' ')
+    _count=$(wc -l < "$_digest_file" | tr -d ' ')
     echo "Posts: $_count"
     echo ""
 
-    # Show each post: date | views | text preview
-    echo "$_result" | awk -F'\t' '{
-        # Extract time from ISO date
-        split($2, dt, "T")
-        time = dt[2]
-        sub(/\+.*/, "", time)
-        sub(/:00$/, "", time)
-
-        # Truncate text to 120 chars for digest
-        # TSV cols: $1=id $2=date $3=views $4=reactions $5=fwd_from $6=fwd_link $7=text $8=media_url
-        text = $7
-        if (length(text) > 120) text = substr(text, 1, 120) "..."
-
-        printf "  %s | %s views | %s\n", time, $3, text
-    }'
+    awk -F'\t' -f "$SCRIPT_DIR/text.awk" -f - "$_digest_file" <<'AWK'
+    NR > 30 { exit }
+    {
+        text = plain_text($7)
+        # Count only UTF-8 leading bytes, including on byte-oriented awk.
+        chars = 0
+        for (i = 1; i <= length(text); i++) {
+            if (substr(text, i, 1) !~ /[\200-\277]/ && ++chars > 120) {
+                text = substr(text, 1, i - 1) "..."
+                break
+            }
+        }
+        printf "  %s %s | %s views | %s\n", substr($2, 1, 10), substr($2, 12, 5), $3, text
+    }
+AWK
+    if [ "$_count" -gt 30 ]; then
+        echo "... $(( _count - 30 )) more posts, full data in: $_digest_file"
+    fi
     echo ""
 done
-IFS="$_old_ifs"
 
 echo "=== End of digest ==="
+exit "$_status"
