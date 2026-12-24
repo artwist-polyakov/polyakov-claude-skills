@@ -231,7 +231,7 @@ uv run scripts/adgroups.py --account "логин" --campaign 123 --rarely-served
 
 ### Пересечения ключевых и минус-фраз
 
-До 18 января 2027 года [Директ](https://yandex.ru/support/direct/ru/keywords/negative-keywords#peresechenie-klyuchevyh-i-minus-fraz) игнорирует минус-фразу только для ключа, в который она целиком входит с учётом операторов. С этой даты — для всей группы, включая автотаргетинг. В группах без пересечения минус продолжит работать.
+До 1 февраля 2027 года [Директ](https://yandex.ru/support/direct/ru/keywords/negative-keywords#peresechenie-klyuchevyh-i-minus-fraz) игнорирует минус-фразу только для ключа, в который она целиком входит с учётом операторов. С этой даты — для всей группы, включая автотаргетинг. В группах без пересечения минус продолжит работать.
 
 ```bash
 uv run scripts/keywords_write.py --account ЛОГИН negative conflicts --campaign ID

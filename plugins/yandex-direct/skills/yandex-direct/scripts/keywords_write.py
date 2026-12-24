@@ -469,7 +469,7 @@ def conflicts(client: Client, account: str, accounts: Accounts,
         "Сравнение по словам без склонения. Полный список ключей и их ID — с --json.",
     ]
     if rows:
-        lines.append("До 18.01.2027 пересечение отменяет минус для ключа, с этой даты "
+        lines.append("До 01.02.2027 пересечение отменяет минус для ключа, с этой даты "
                      "— для всей его группы, включая автотаргетинг.")
     for row in rows:
         keys = row["keywords"]
